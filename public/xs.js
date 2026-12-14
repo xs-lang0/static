@@ -862,6 +862,82 @@ function blockingStdin() {
   return new TextDecoder().decode(copy);
 }
 
+// ---- gfx: windows shown on the page ----
+// A window is the file /dev/gfx. Writes are commands, each an op, a
+// length and a body (little-endian): 1 open (width, height, scale,
+// title), 2 a frame (width, height, RGBA bytes), 3 a title. Reads hand
+// back input events, 48 bytes each, from a ring in a SharedArrayBuffer
+// the page fills: [0] read index, [1] write index, then the slots.
+const GFX_EVENT = 48, GFX_SLOTS = 256;
+const gfxWins = new Map();
+let gfxNextId = 1;
+let gfxShown = false;   // whether there's a page to show windows on
+
+function gfxOpen() {
+  const fd = nextFd++;
+  let sab = null;
+  try { sab = new SharedArrayBuffer(8 + GFX_SLOTS * GFX_EVENT); } catch (e) {}
+  gfxWins.set(fd, {
+    id: gfxNextId++, pend: new Uint8Array(0), sab,
+    idx: sab ? new Int32Array(sab, 0, 2) : null,
+    slots: sab ? new Uint8Array(sab, 8) : null,
+  });
+  return fd;
+}
+
+function gfxWrite(fd, bytes) {
+  const w = gfxWins.get(fd);
+  let b = bytes;
+  if (w.pend.length) { b = new Uint8Array(w.pend.length + bytes.length); b.set(w.pend); b.set(bytes, w.pend.length); }
+  let at = 0;
+  while (b.length - at >= 8) {
+    const dv = new DataView(b.buffer, b.byteOffset + at, b.length - at);
+    const op = dv.getUint32(0, true), len = dv.getUint32(4, true);
+    if (b.length - at < 8 + len) break;
+    const body = b.subarray(at + 8, at + 8 + len);
+    const bv = new DataView(body.buffer, body.byteOffset, body.byteLength);
+    if (op === 1) {
+      self.postMessage({ cmd: "gfx-open", gfx: w.id, width: bv.getUint32(0, true),
+        height: bv.getUint32(4, true), scale: bv.getUint32(8, true),
+        title: new TextDecoder().decode(body.slice(12)), events: w.sab });
+    } else if (op === 2) {
+      const pixels = new Uint8ClampedArray(body.slice(8));
+      self.postMessage({ cmd: "gfx-frame", gfx: w.id, width: bv.getUint32(0, true),
+        height: bv.getUint32(4, true), pixels }, [pixels.buffer]);
+    } else if (op === 3) {
+      self.postMessage({ cmd: "gfx-title", gfx: w.id, title: new TextDecoder().decode(body.slice()) });
+    }
+    at += 8 + len;
+  }
+  w.pend = at < b.length ? b.slice(at) : new Uint8Array(0);
+}
+
+function gfxRead(fd, out, len) {
+  const w = gfxWins.get(fd);
+  if (!w.idx) return 0;
+  let head = Atomics.load(w.idx, 0);
+  const tail = Atomics.load(w.idx, 1);
+  let n = 0;
+  while (head !== tail && n + GFX_EVENT <= len) {
+    const s = (head % GFX_SLOTS) * GFX_EVENT;
+    out.set(w.slots.subarray(s, s + GFX_EVENT), n);
+    n += GFX_EVENT;
+    head = (head + 1) | 0;
+  }
+  Atomics.store(w.idx, 0, head);
+  return n;
+}
+
+function gfxClose(fd) {
+  const w = gfxWins.get(fd);
+  gfxWins.delete(fd);
+  self.postMessage({ cmd: "gfx-close", gfx: w.id });
+}
+
+// a program that ends with a window still open has it closed, as when a
+// native process exits
+function gfxCloseAll() { for (const fd of Array.from(gfxWins.keys())) gfxClose(fd); }
+
 class XSExit { constructor(code) { this.code = code; } }
 
 function runWasi(argv, config) {
@@ -909,8 +985,18 @@ function runWasi(argv, config) {
         const ptr = v().getUint32(iovPtr + i * 8, true);
         const len = v().getUint32(iovPtr + i * 8 + 4, true);
         const bytes = m().slice(ptr, ptr + len);
-        if (fd === 1) { stdoutBuf += new TextDecoder().decode(bytes); stdoutBuf = flushLine(stdoutBuf, onStdout); }
+        if (fd === 1) {
+          if (config.binaryStdout && config.stdoutBytes) {
+            // Raw byte path: hand the bytes through untouched. Used by
+            // --emit wasm so the binary output survives intact.
+            config.stdoutBytes(bytes);
+          } else {
+            stdoutBuf += new TextDecoder().decode(bytes);
+            stdoutBuf = flushLine(stdoutBuf, onStdout);
+          }
+        }
         else if (fd === 2) { stderrBuf += new TextDecoder().decode(bytes); stderrBuf = flushLine(stderrBuf, onStderr); }
+        else if (gfxWins.has(fd)) gfxWrite(fd, bytes);
         else vfs.write(fd, bytes);
         total += len;
       }
@@ -943,7 +1029,7 @@ function runWasi(argv, config) {
         const ptr = v().getUint32(iovPtr + i * 8, true);
         const len = v().getUint32(iovPtr + i * 8 + 4, true);
         const buf = m().subarray(ptr, ptr + len);
-        const n = vfs.read(fd, buf, len);
+        const n = gfxWins.has(fd) ? gfxRead(fd, buf, len) : vfs.read(fd, buf, len);
         total += n;
         if (n < len) break;
       }
@@ -957,7 +1043,11 @@ function runWasi(argv, config) {
       v().setBigUint64(outPtr, BigInt(p), true);
       return 0;
     },
-    fd_close(fd) { if (fd <= 3) return 0; return vfs.close(fd) ? 0 : 8; },
+    fd_close(fd) {
+      if (fd <= 3) return 0;
+      if (gfxWins.has(fd)) { gfxClose(fd); return 0; }
+      return vfs.close(fd) ? 0 : 8;
+    },
     fd_fdstat_get(fd, ptr) {
       v().setUint8(ptr, fd <= 2 ? 2 : 4);
       v().setUint16(ptr + 2, 0, true);
@@ -972,7 +1062,7 @@ function runWasi(argv, config) {
     fd_prestat_dir_name(fd, p) { if (fd === 3) { m()[p] = 47; return 0; } return 8; },
     path_open(_, __, pp, pl, of, ___, ____, _____, fdOut) {
       const p = new TextDecoder().decode(m().slice(pp, pp + pl));
-      const fd = vfs.open(p, of);
+      const fd = norm(p) !== "dev/gfx" ? vfs.open(p, of) : gfxShown ? gfxOpen() : -1;
       if (fd < 0) return 44;
       v().setUint32(fdOut, fd, true);
       return 0;
@@ -1092,6 +1182,7 @@ self.onmessage = async (ev) => {
   try {
     if (d.cmd === "init") {
       const hasSAB = initSAB();
+      gfxShown = !!d.gfx;
       mod = await WebAssembly.compileStreaming(fetch(d.wasmUrl));
       vfs = buildVFS();
       self.postMessage({ cmd: "ready", sharedBuffer: stdinSAB, hasSAB });
@@ -1102,9 +1193,42 @@ self.onmessage = async (ev) => {
     } else if (d.cmd === "run") {
       const code = d.code;
       vfs.writeFile("__run__.xs", code);
-      runWasi(["xs", "/__run__.xs"], d.config || {});
+      try { runWasi(["xs", "/__run__.xs"], d.config || {}); }
+      finally { gfxCloseAll(); }
       vfs.deleteFile("__run__.xs");
       self.postMessage({ cmd: "done", id: d.id });
+    } else if (d.cmd === "exec") {
+      // Run the xs cli with caller-supplied argv. Captures stdout / stderr
+      // and reports them back so the host can pull --emit c / js / wasm /
+      // ast output without spawning a fresh runtime.
+      //
+      // d.binary switches the stdout capture from text-decoded strings to
+      // raw byte chunks (Uint8Array), used by --emit wasm so the binary
+      // output survives. Stderr stays text in both modes.
+      const argv = ["xs", ...(d.argv || [])];
+      const binary = !!d.binary;
+      let stdoutText = "", stderr = "";
+      const stdoutChunks = [];
+      const cap = {
+        ...(d.config || {}),
+        binaryStdout: binary,
+        stdoutBytes: binary ? (bytes) => { if (bytes && bytes.length) stdoutChunks.push(new Uint8Array(bytes)); } : undefined,
+        stderrPartial: (t) => { stderr += t; },
+        stdout: binary ? () => {} : (t) => { stdoutText += t + "\\n"; },
+        stderr: (t) => { stderr += t + "\\n"; },
+      };
+      try { runWasi(argv, cap); }
+      catch (e) { stderr += String(e && e.message || e); }
+      finally { gfxCloseAll(); }
+      let stdoutBytes = null;
+      if (binary) {
+        let total = 0; for (const c of stdoutChunks) total += c.length;
+        stdoutBytes = new Uint8Array(total);
+        let off = 0; for (const c of stdoutChunks) { stdoutBytes.set(c, off); off += c.length; }
+      }
+      const payload = { cmd: "exec-resp", id: d.id, stdout: binary ? "" : stdoutText, stderr };
+      if (binary && stdoutBytes) payload.stdoutBytes = stdoutBytes;
+      self.postMessage(payload, binary && stdoutBytes ? [stdoutBytes.buffer] : []);
     } else if (d.cmd === "read") {
       self.postMessage({ cmd: "read-resp", id: d.id, data: vfs.readFile(d.path) });
     } else if (d.cmd === "list") {
@@ -1116,6 +1240,147 @@ self.onmessage = async (ev) => {
 };
 `;
 
+  // ---- gfx windows: the page side ----
+  // The worker posts gfx-open / gfx-frame / gfx-title / gfx-close; each
+  // window becomes a <canvas>. Where it goes is up to the page:
+  // config.onGfx({ type: "open" | "title" | "close", canvas, title, ... })
+  // is told about it, and without one it goes in config.gfxContainer
+  // (or the body). Input on the canvas goes back through the window's
+  // shared event ring, in the 48-byte records xs reads.
+  const GFX_KIND = { quit: 1, key_down: 2, key_up: 3, mouse_move: 4, mouse_down: 5,
+                     mouse_up: 6, wheel: 7, text: 8 };
+  const GFX_NAMED_KEYS = {
+    Space: "space", Enter: "enter", NumpadEnter: "enter", Escape: "escape", Tab: "tab",
+    Backspace: "backspace", Delete: "delete", Insert: "insert", Home: "home", End: "end",
+    PageUp: "pageup", PageDown: "pagedown", ArrowLeft: "left", ArrowRight: "right",
+    ArrowUp: "up", ArrowDown: "down", ShiftLeft: "shift", ShiftRight: "shift",
+    ControlLeft: "ctrl", ControlRight: "ctrl", AltLeft: "alt", AltRight: "alt",
+    MetaLeft: "meta", MetaRight: "meta", CapsLock: "capslock",
+    Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]", Semicolon: ";",
+    Quote: "'", Comma: ",", Period: ".", Slash: "/", Backslash: "\\", Backquote: "`",
+  };
+
+  // the name xs gives a key, the same on every platform
+  function gfxKeyName(code) {
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+    if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+    if (/^Numpad[0-9]$/.test(code)) return code.slice(6);
+    if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code.toLowerCase();
+    return GFX_NAMED_KEYS[code] || "";
+  }
+
+  function makeGfxHost(config) {
+    const wins = new Map();
+
+    function push(w, kind, f) {
+      if (!w.idx) return;
+      const head = Atomics.load(w.idx, 0), tail = Atomics.load(w.idx, 1);
+      if (((tail - head) | 0) >= 256) return;   // xs isn't reading: drop it
+      const base = (tail % 256) * 48;
+      const dv = new DataView(w.slots.buffer, w.slots.byteOffset + base, 48);
+      for (let i = 0; i < 48; i++) dv.setUint8(i, 0);
+      dv.setInt32(0, GFX_KIND[kind], true);
+      dv.setInt32(4, f.button || 0, true);
+      dv.setInt32(8, f.x || 0, true);
+      dv.setInt32(12, f.y || 0, true);
+      dv.setFloat32(16, f.dx || 0, true);
+      dv.setFloat32(20, f.dy || 0, true);
+      const enc = new TextEncoder();
+      if (f.key) w.slots.set(enc.encode(f.key).subarray(0, 15), base + 24);
+      if (f.text) w.slots.set(enc.encode(f.text).subarray(0, 7), base + 40);
+      Atomics.store(w.idx, 1, (tail + 1) | 0);
+    }
+
+    function where(w, ev) {
+      const r = w.canvas.getBoundingClientRect();
+      return {
+        x: Math.floor((ev.clientX - r.left) * w.canvas.width / (r.width || 1)),
+        y: Math.floor((ev.clientY - r.top) * w.canvas.height / (r.height || 1)),
+      };
+    }
+
+    function open(d) {
+      const canvas = document.createElement("canvas");
+      canvas.width = d.width;
+      canvas.height = d.height;
+      canvas.style.width = d.width * d.scale + "px";
+      canvas.style.height = d.height * d.scale + "px";
+      canvas.style.imageRendering = "pixelated";
+      canvas.tabIndex = 0;
+      canvas.title = d.title;
+      canvas.className = "xs-gfx";
+      const w = {
+        canvas, ctx: canvas.getContext("2d"), frame: null, raf: 0,
+        idx: d.events ? new Int32Array(d.events, 0, 2) : null,
+        slots: d.events ? new Uint8Array(d.events, 8) : null,
+        held: new Set(), listeners: [],
+      };
+      const on = (target, type, fn, opts) => { target.addEventListener(type, fn, opts); w.listeners.push([target, type, fn, opts]); };
+      on(canvas, "keydown", (ev) => {
+        const key = gfxKeyName(ev.code);
+        if (key && !ev.repeat) { w.held.add(key); push(w, "key_down", { key }); }
+        if (ev.key && [...ev.key].length === 1 && !ev.ctrlKey && !ev.metaKey) push(w, "text", { text: ev.key });
+        if (key && !ev.ctrlKey && !ev.metaKey) ev.preventDefault();
+      });
+      on(canvas, "keyup", (ev) => {
+        const key = gfxKeyName(ev.code);
+        if (key) { w.held.delete(key); push(w, "key_up", { key }); }
+      });
+      // keys held when focus goes would otherwise stay down
+      on(canvas, "blur", () => { for (const key of w.held) push(w, "key_up", { key }); w.held.clear(); });
+      on(canvas, "mousemove", (ev) => push(w, "mouse_move", where(w, ev)));
+      on(canvas, "mousedown", (ev) => {
+        canvas.focus();
+        push(w, "mouse_down", { ...where(w, ev), button: [1, 3, 2][ev.button] || 1 });
+        ev.preventDefault();
+      });
+      on(window, "mouseup", (ev) => push(w, "mouse_up", { ...where(w, ev), button: [1, 3, 2][ev.button] || 1 }));
+      on(canvas, "wheel", (ev) => { push(w, "wheel", { dx: ev.deltaX / 100, dy: -ev.deltaY / 100 }); ev.preventDefault(); }, { passive: false });
+      on(canvas, "contextmenu", (ev) => ev.preventDefault());
+      wins.set(d.gfx, w);
+      const info = { type: "open", id: d.gfx, canvas, title: d.title, width: d.width, height: d.height, scale: d.scale };
+      if (config.onGfx) config.onGfx(info);
+      else (config.gfxContainer || document.body).appendChild(canvas);
+      canvas.focus();
+    }
+
+    function frame(d) {
+      const w = wins.get(d.gfx);
+      if (!w) return;
+      w.frame = d;   // only the newest frame is drawn, once a display refresh
+      if (!w.raf) w.raf = requestAnimationFrame(() => {
+        w.raf = 0;
+        const f = w.frame;
+        if (f) w.ctx.putImageData(new ImageData(f.pixels, f.width, f.height), 0, 0);
+      });
+    }
+
+    function close(d) {
+      const w = wins.get(d.gfx);
+      if (!w) return;
+      wins.delete(d.gfx);
+      if (w.raf) cancelAnimationFrame(w.raf);
+      for (const [t, type, fn, opts] of w.listeners) t.removeEventListener(type, fn, opts);
+      const info = { type: "close", id: d.gfx, canvas: w.canvas };
+      if (config.onGfx) config.onGfx(info);
+      else w.canvas.remove();
+    }
+
+    function handle(d) {
+      if (d.cmd === "gfx-open") open(d);
+      else if (d.cmd === "gfx-frame") frame(d);
+      else if (d.cmd === "gfx-title") {
+        const w = wins.get(d.gfx);
+        if (w) { w.canvas.title = d.title; if (config.onGfx) config.onGfx({ type: "title", id: d.gfx, canvas: w.canvas, title: d.title }); }
+      } else if (d.cmd === "gfx-close") close(d);
+      else return false;
+      return true;
+    }
+    // a worker that's stopped can't close its windows: close them here
+    handle.closeAll = () => { for (const id of Array.from(wins.keys())) close({ gfx: id }); };
+    return handle;
+  }
+
   async function loadXSWorker(config) {
     const wasmUrl = config.wasmUrl || DEFAULT_WASM_URL;
     const blob = new Blob([WORKER_SRC], { type: "application/javascript" });
@@ -1125,8 +1390,15 @@ self.onmessage = async (ev) => {
     let stdinFlag = null;
     let stdinBytes = null;
 
-    // ready handshake
+    // ready handshake. Reject on a worker-level error so a syntax error
+    // inside WORKER_SRC fails fast instead of hanging the host's await.
     await new Promise((resolve, reject) => {
+      const onErr = (e) => {
+        worker.removeEventListener("error", onErr);
+        worker.removeEventListener("message", onMsg);
+        reject(new Error("worker error: " + (e && e.message || e)));
+      };
+      worker.addEventListener("error", onErr);
       const onMsg = (ev) => {
         if (ev.data.cmd === "ready") {
           sharedBuffer = ev.data.sharedBuffer;
@@ -1144,7 +1416,8 @@ self.onmessage = async (ev) => {
         }
       };
       worker.addEventListener("message", onMsg);
-      worker.postMessage({ cmd: "init", wasmUrl });
+      // run from inside a worker, as some pages do, there's no page here
+      worker.postMessage({ cmd: "init", wasmUrl, gfx: typeof document !== "undefined" });
     });
 
     let reqId = 0;
@@ -1167,8 +1440,10 @@ self.onmessage = async (ev) => {
       });
     }
 
+    const gfx = makeGfxHost(config);
     worker.addEventListener("message", (ev) => {
       const d = ev.data;
+      if (gfx(d)) return;
       if (d.cmd === "stdout") { (config.stdout || (() => {}))(d.line); return; }
       if (d.cmd === "stderr") { (config.stderr || (() => {}))(d.line); return; }
       if (d.cmd === "stdout-partial") {
@@ -1188,6 +1463,14 @@ self.onmessage = async (ev) => {
       else if (d.cmd === "done") { pending.delete(d.id); entry.resolve(d.result || ""); }
       else if (d.cmd === "read-resp" || d.cmd === "list-resp" || d.cmd === "files-ok") {
         pending.delete(d.id); entry.resolve(d.data);
+      }
+      else if (d.cmd === "exec-resp") {
+        pending.delete(d.id);
+        entry.resolve({
+          stdout: d.stdout || "",
+          stderr: d.stderr || "",
+          stdoutBytes: d.stdoutBytes || null,
+        });
       }
     });
 
@@ -1233,6 +1516,15 @@ self.onmessage = async (ev) => {
         await callWorker({ cmd: "files", files: { [path]: content } });
       },
 
+      /** Run the xs cli with caller-supplied argv (the leading "xs" is
+       * implicit). Resolves to `{ stdout, stderr, stdoutBytes }`. Stdout
+       * is normally a string; pass `{ binary: true }` to capture stdout
+       * as raw Uint8Array bytes instead (in which case `stdout` is "" and
+       * `stdoutBytes` holds the bytes). Stderr is always a string. */
+      async exec(argv, opts) {
+        return callWorker({ cmd: "exec", argv, binary: !!(opts && opts.binary) });
+      },
+
       async readFile(path) {
         return callWorker({ cmd: "read", path });
       },
@@ -1256,7 +1548,7 @@ self.onmessage = async (ev) => {
         return Promise.all(items.map(e => xs.fetch(e.url, e.path, e.opts)));
       },
 
-      terminate() { worker.terminate(); },
+      terminate() { worker.terminate(); gfx.closeAll(); },
 
       get _worker() { return worker; },
       get hasAsyncStdin() { return !!stdinBytes; },
