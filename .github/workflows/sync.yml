@@ -45,6 +45,16 @@ jobs:
             fi
           fi
 
+          # xs.js is kept in the site's repo, next to the playground that
+          # uses it. A bad download leaves the copy here alone.
+          if curl -fsSL -o /tmp/xs.js https://xslang.org/xs.js &&
+             node --check /tmp/xs.js && grep -q "loadXS" /tmp/xs.js; then
+            cp /tmp/xs.js public/xs.js
+            echo "xs.js: $(wc -c < public/xs.js) bytes"
+          else
+            echo "::warning::couldn't get a good xs.js from the site, keeping the old one"
+          fi
+
           # write version file
           echo "$TAG" > public/version.txt
 
